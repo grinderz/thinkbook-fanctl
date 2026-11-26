@@ -49,6 +49,9 @@ requires root. Use the installed executable's path with sudo:
 sudo ~/.local/bin/thinkbook-fanctl status
 sudo ~/.local/bin/thinkbook-fanctl status --json
 
+# Only the control mode and actual/target RPM: 5 ACPI requests instead of 12.
+sudo ~/.local/bin/thinkbook-fanctl status --brief --json
+
 # Optional foreground monitoring; Ctrl+C exits. It is never started automatically.
 sudo ~/.local/bin/thinkbook-fanctl watch --interval 2 --json
 
@@ -63,7 +66,12 @@ thinkbook-fanctl --version
 ```
 
 No subcommand defaults to `status`. The manual duration defaults to five
-seconds. JSON monitoring output contains one object per sample; status JSON
+seconds and is capped at 600; `set --interval` (default 1 s) spaces the
+samples. The deadline runs on `CLOCK_BOOTTIME`, so time spent in suspend
+counts toward it. A manual session is refused, or ended with automatic
+control restored, once the CPU Tctl from `k10temp` reaches 90 °C; Tctl is
+checked at least once a second regardless of the sample interval.
+JSON monitoring output contains one object per sample; status JSON
 is general telemetry, not the Waybar custom-module `text`/`tooltip` format.
 The table prints `Control: auto` or `Control: manual`; JSON includes
 `control_mode` and `control_mode_raw`. The mode is read from the EC, so

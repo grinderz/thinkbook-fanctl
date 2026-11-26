@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import struct
 import sys
@@ -28,6 +29,10 @@ ENDPOINT = Path('/proc/acpi/call')
 LOCK_DIR = Path('/run/lock')
 # The writable cancellation state belongs in root's runtime directory.
 CONTROL_LOCK = Path('/run/thinkbook-fanctl-control.lock')
+HWMON = Path('/sys/class/hwmon')
+# A manual session ends at this CPU Tctl (k10temp) or after this many seconds.
+THERMAL_LIMIT_C = 90
+MAX_MANUAL_SECONDS = 600
 STOP_SIGNALS = (
     signal.SIGINT,
     signal.SIGTERM,
@@ -49,6 +54,12 @@ def locked(path, *, nonblocking=False):
         yield handle
 
 
+def now():
+    # Unlike monotonic(), BOOTTIME advances during suspend, so a manual
+    # session cannot outlive its deadline across a sleep.
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 def check_hardware():
     for key, expected in IDENTITY.items():
         actual = (Path('/sys/class/dmi/id') / key).read_text().strip()
@@ -65,9 +76,25 @@ def check_hardware():
 
 
 class FanController:
+    acpi_locked = False
+    tctl_path = None
+
+    @contextlib.contextmanager
+    def exclusive(self):
+        """Hold the ACPI lock across several requests; reentrant."""
+        if self.acpi_locked:
+            yield
+            return
+        with locked(LOCK_DIR / 'thinkbook-fanctl-acpi.lock'):
+            self.acpi_locked = True
+            try:
+                yield
+            finally:
+                self.acpi_locked = False
+
     def call(self, request):
         # Serialize the request/response pair across this utility's processes.
-        with locked(LOCK_DIR / 'thinkbook-fanctl-acpi.lock'):
+        with self.exclusive():
             ENDPOINT.write_text(request + '\n')
             response = ENDPOINT.read_bytes().rstrip(b'\0\n').decode('ascii')
         if response.startswith('Error:'):
@@ -116,20 +143,44 @@ class FanController:
             'control_mode_raw': raw,
         }
 
-    def status(self):
-        fans = []
-        for fan_id in (1, 2):
-            fans.append(
-                {
-                    'id': fan_id,
-                    'rpm': self.wmi(0x11, fan_id),
-                    'indexed_rpm': self.field(fan_id, 4) * 100,
-                    'target_rpm': self.field(fan_id, 0x25) * 100,
-                    'drive_raw': self.field(fan_id, 2),
-                    'flags_raw': self.field(fan_id, 6),
-                }
+    def status(self, brief=False):
+        # Brief: actual and target RPM only, 5 ACPI requests instead of 11.
+        # One lock for the whole sample keeps it consistent.
+        with self.exclusive():
+            fans = []
+            for fan_id in (1, 2):
+                fan = {'id': fan_id, 'rpm': self.wmi(0x11, fan_id)}
+                if brief:
+                    fan['target_rpm'] = self.field(fan_id, 0x25) * 100
+                else:
+                    fan.update(
+                        indexed_rpm=self.field(fan_id, 4) * 100,
+                        target_rpm=self.field(fan_id, 0x25) * 100,
+                        drive_raw=self.field(fan_id, 2),
+                        flags_raw=self.field(fan_id, 6),
+                    )
+                fans.append(fan)
+            mode = self.mode()
+        return {'model': '21LG', 'bios': 'NLCN37WW', **mode, 'fans': fans}
+
+    def temperature(self):
+        """Return the CPU Tctl from k10temp in degrees Celsius."""
+        if self.tctl_path is None:
+            for hwmon in sorted(HWMON.iterdir()):
+                with contextlib.suppress(OSError):
+                    if (hwmon / 'name').read_text().strip() == 'k10temp':
+                        self.tctl_path = hwmon / 'temp1_input'
+                        break
+            else:
+                raise RuntimeError('k10temp is missing; the thermal guard needs Tctl.')
+        return int(self.tctl_path.read_text()) / 1000
+
+    def check_temperature(self):
+        celsius = self.temperature()
+        if celsius >= THERMAL_LIMIT_C:
+            raise RuntimeError(
+                f'CPU Tctl reached {celsius:.1f} C (limit {THERMAL_LIMIT_C} C).'
             )
-        return {'model': '21LG', 'bios': 'NLCN37WW', **self.mode(), 'fans': fans}
 
     def set_targets(self, first, second):
         if self.wmi(0x12, 1, first) != 1:
@@ -203,12 +254,20 @@ def format_table(data):
         lines.append(
             f'WQA5: channel {caps["id"]}, {caps["min_rpm"]}-{caps["max_rpm"]} RPM (fan 1)'
         )
-    lines.append('Fan    WMI RPM    Indexed RPM    Target RPM    Drive    Flags')
+    full = all('drive_raw' in fan for fan in data['fans'])
+    lines.append(
+        'Fan    WMI RPM    Indexed RPM    Target RPM    Drive    Flags'
+        if full
+        else 'Fan    WMI RPM    Target RPM'
+    )
     for fan in data['fans']:
-        lines.append(
-            f'{fan["id"]:>3} {fan["rpm"]:>10} {fan["indexed_rpm"]:>14}'
-            f' {fan["target_rpm"]:>13} {fan["drive_raw"]:>8} {fan["flags_raw"]:>#8x}'
-        )
+        row = f'{fan["id"]:>3} {fan["rpm"]:>10}'
+        if full:
+            row += f' {fan["indexed_rpm"]:>14}'
+        row += f' {fan["target_rpm"]:>13}'
+        if full:
+            row += f' {fan["drive_raw"]:>8} {fan["flags_raw"]:>#8x}'
+        lines.append(row)
     return '\n'.join(lines) + '\n'
 
 
@@ -217,7 +276,11 @@ class ReportFile(io.FileIO):
         # TextIOWrapper expects a complete write, including on nonblocking pipes.
         remaining = memoryview(data)
         while remaining:
-            remaining = remaining[os.write(self.fileno(), remaining) :]
+            try:
+                remaining = remaining[os.write(self.fileno(), remaining) :]
+            except BlockingIOError:
+                # Wait for the reader; a signal handler can still interrupt.
+                select.select([], [self.fileno()], [])
         return len(data)
 
 
@@ -279,7 +342,7 @@ class ManualSignals:
         # Check for external auto even while telemetry or stdout is blocked.
         delay = 0.25
         if self.deadline is not None:
-            delay = min(delay, max(0.000001, self.deadline - time.monotonic()))
+            delay = min(delay, max(0.000001, self.deadline - now()))
         signal.setitimer(signal.ITIMER_REAL, delay)
 
     def handle(self, signum, frame):
@@ -289,7 +352,7 @@ class ManualSignals:
             return
         if self.stop_requested:
             error = KeyboardInterrupt()
-        elif self.deadline is not None and time.monotonic() >= self.deadline:
+        elif self.deadline is not None and now() >= self.deadline:
             error = ManualDeadline()
         elif CONTROL_LOCK.stat().st_size == 0:
             error = RuntimeError('Manual session cancelled by auto.')
@@ -338,8 +401,9 @@ def check_limits(controller, first, second):
             )
 
 
-def monitor_manual(controller, first, second, deadline, as_json):
-    while time.monotonic() < deadline:
+def monitor_manual(controller, first, second, deadline, interval, as_json):
+    while now() < deadline:
+        controller.check_temperature()
         sample = controller.status()
         if sample['control_mode'] != 'manual':
             raise RuntimeError('EC left manual mode.')
@@ -347,12 +411,14 @@ def monitor_manual(controller, first, second, deadline, as_json):
         if actual != (first, second):
             raise RuntimeError(f'Fan targets changed during manual control: {actual}.')
         emit(sample, as_json, 'manual')
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
+        # Samples follow the interval; Tctl is checked at least once a second.
+        next_sample = min(deadline, now() + interval)
+        while (remaining := next_sample - now()) > 0:
             time.sleep(min(1, remaining))
+            controller.check_temperature()
 
 
-def manual(controller, first, second, seconds, as_json):
+def manual(controller, first, second, seconds, interval, as_json):
     with contextlib.ExitStack() as session:
         with locked(CONTROL_LOCK) as state:
             session.enter_context(
@@ -367,16 +433,19 @@ def manual(controller, first, second, seconds, as_json):
                 with signals.active():
                     signals.arm()
                     check_limits(controller, first, second)
+                    controller.check_temperature()
                     emit(controller.status(), as_json, 'before')
                     with locked(CONTROL_LOCK) as state:
                         if state.read() != 'pending\n':
                             raise RuntimeError('Manual session cancelled by auto.')
-                        signals.deadline = time.monotonic() + seconds
+                        signals.deadline = now() + seconds
                         signals.arm()
                         attempted = True
                         controller.set_targets(first, second)
                         confirmed = True
-                    monitor_manual(controller, first, second, signals.deadline, as_json)
+                    monitor_manual(
+                        controller, first, second, signals.deadline, interval, as_json
+                    )
             except ManualDeadline:
                 if not confirmed:
                     raise RuntimeError(
@@ -411,6 +480,15 @@ def positive_seconds(value):
         )
     if result > TIMEOUT_MAX:
         raise argparse.ArgumentTypeError(f'Seconds must be at most {TIMEOUT_MAX:.0f}.')
+    return result
+
+
+def manual_seconds(value):
+    result = positive_seconds(value)
+    if result > MAX_MANUAL_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f'Seconds must be at most {MAX_MANUAL_SECONDS} for a manual session.'
+        )
     return result
 
 
@@ -454,7 +532,8 @@ def parse_args(argv=None):
     parser.add_argument(
         '--version', action='version', version=f'%(prog)s {__version__}'
     )
-    parser.set_defaults(command='status', json=False)
+    # No subcommand leaves command as None; run_command treats it as status.
+    parser.set_defaults(json=False, brief=False)
     output = argparse.ArgumentParser(add_help=False)
     output.add_argument(
         '--json',
@@ -462,10 +541,15 @@ def parse_args(argv=None):
         help='Emit JSON; watch/set emit one object per sample.',
     )
     commands = parser.add_subparsers(dest='command')
-    commands.add_parser(
+    status = commands.add_parser(
         'status',
         parents=[output],
         help='Read both fans, control mode, and WQA5 capabilities (default).',
+    )
+    status.add_argument(
+        '--brief',
+        action='store_true',
+        help='Read only control mode and actual/target RPM; skip raw bytes and WQA5.',
     )
     watch = commands.add_parser(
         'watch', parents=[output], help='Read repeatedly; Ctrl+C exits.'
@@ -483,9 +567,15 @@ def parse_args(argv=None):
     setter.add_argument('fan2_rpm', type=rpm_value)
     setter.add_argument(
         '--seconds',
-        type=positive_seconds,
+        type=manual_seconds,
         default=5,
-        help='Hold duration (default: 5).',
+        help=f'Hold duration (default: 5, at most {MAX_MANUAL_SECONDS}).',
+    )
+    setter.add_argument(
+        '--interval',
+        type=positive_seconds,
+        default=1,
+        help='Seconds between samples (default: 1); Tctl is checked every second.',
     )
     commands.add_parser(
         'auto',
@@ -511,14 +601,22 @@ def run_command(args):
     with report_output():
         if command == 'set':
             signal.signal(signal.SIGTSTP, interrupted)
-            manual(controller, args.fan1_rpm, args.fan2_rpm, args.seconds, args.json)
+            manual(
+                controller,
+                args.fan1_rpm,
+                args.fan2_rpm,
+                args.seconds,
+                args.interval,
+                args.json,
+            )
         elif command == 'watch':
             while True:
                 emit(controller.status(), args.json, 'status')
                 sleep_interval(args.interval)
         else:
-            data = controller.status()
-            data['capabilities'] = controller.capabilities()
+            data = controller.status(brief=args.brief)
+            if not args.brief:
+                data['capabilities'] = controller.capabilities()
             emit(data, args.json, 'status')
 
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thinkbook-fanctl"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Fan telemetry and bounded manual control for Lenovo ThinkBook 21LG"
 readme = "README.md"
 license = "MIT"
@@ -22,6 +22,9 @@ thinkbook-fanctl = "thinkbook_fanctl.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "thinkbook_fanctl.__version__" }
 
 [tool.ruff.format]
 quote-style = "single"

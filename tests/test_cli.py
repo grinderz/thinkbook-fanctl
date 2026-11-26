@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from multiprocessing.managers import BaseManager
 from pathlib import Path
@@ -27,6 +28,15 @@ class SimulatedEC(fanctl.FanController):
         self.failure = failure
         self.auto_attempts = 0
         self.final_read_failed = False
+        self.temperature_reads = 0
+
+    def temperature(self):
+        self.temperature_reads += 1
+        if self.failure == 'hot' or (
+            self.failure == 'overheat_in_manual' and self.mode_raw == 0
+        ):
+            return 95.0
+        return 50.0
 
     def call(self, request):
         self.requests.append(request)
@@ -123,7 +133,7 @@ class SimulatedEC(fanctl.FanController):
     def control_history(self):
         return list(self.controls)
 
-    def status(self):
+    def status(self, brief=False):
         if self.failure == 'drift_during_sample' and self.mode_raw == 0:
             self.targets[2] = 2200
         if self.auto_attempts and (
@@ -133,7 +143,7 @@ class SimulatedEC(fanctl.FanController):
             )
         ):
             self.mode_raw = 0
-        return super().status()
+        return super().status(brief)
 
 
 class ECManager(BaseManager):
@@ -164,6 +174,9 @@ def run_simulated_cli(
     class RemoteController(fanctl.FanController):
         def call(self, request):
             return ec.call(request)
+
+        def temperature(self):
+            return ec.temperature()
 
         def wmi(self, operation, fan_id, rpm=0):
             result = super().wmi(operation, fan_id, rpm)
@@ -281,6 +294,7 @@ with TemporaryDirectory() as tmp, patch.multiple(
             patch.multiple(
                 fanctl,
                 check_hardware=lambda: None,
+                LOCK_DIR=Path(directory),
                 CONTROL_LOCK=Path(directory) / 'control.lock',
                 FanController=lambda: ec,
             ),
@@ -329,9 +343,7 @@ with TemporaryDirectory() as tmp, patch.multiple(
             stack.enter_context(patch.object(fanctl.signal, 'signal'))
             stack.enter_context(patch.object(fanctl.signal, 'setitimer'))
             stack.enter_context(patch.object(fanctl.time, 'sleep', side_effect=sleep))
-            stack.enter_context(
-                patch.object(fanctl.time, 'monotonic', side_effect=lambda: now[0])
-            )
+            stack.enter_context(patch.object(fanctl, 'now', side_effect=lambda: now[0]))
             stack.enter_context(contextlib.redirect_stdout(stdout))
             stack.enter_context(contextlib.redirect_stderr(stderr))
             code = fanctl.main(arguments)
@@ -352,6 +364,102 @@ with TemporaryDirectory() as tmp, patch.multiple(
                 else:
                     self.assertIn('Control: auto (EC 0x08)', output)
                 self.assertIn(f'{fanctl.EC_PATH}.ERCD bb304ab000000', ec.requests)
+
+    def test_brief_status_reads_only_mode_and_rpm(self):
+        code, ec, output, _, _ = self.invoke(['status', '--json', '--brief'])
+        self.assertEqual(code, 0)
+        self.assertEqual(ec.controls, [])
+        self.assertEqual(len(ec.requests), 5)
+        self.assertNotIn(r'\_SB.GZFD.WQA5 0', ec.requests)
+        data = json.loads(output)
+        self.assertNotIn('capabilities', data)
+        self.assertEqual(data['control_mode'], 'auto')
+        self.assertEqual(
+            data['fans'],
+            [
+                {'id': 1, 'rpm': 2200, 'target_rpm': 2200},
+                {'id': 2, 'rpm': 1900, 'target_rpm': 1900},
+            ],
+        )
+        code, _, output, _, _ = self.invoke(['status', '--brief'])
+        self.assertEqual(code, 0)
+        self.assertIn('Fan    WMI RPM    Target RPM\n', output)
+        self.assertIn('  1       2200          2200\n', output)
+
+    def test_status_holds_one_acpi_lock_per_sample(self):
+        ec = SimulatedEC()
+
+        class Endpoint:
+            def write_text(self, text):
+                self.response = ec.call(text.rstrip('\n'))
+
+            def read_bytes(self):
+                return self.response.encode('ascii') + b'\0'
+
+        acquired = []
+        real_locked = fanctl.locked
+
+        def counting(path, **kwargs):
+            acquired.append(path.name)
+            return real_locked(path, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.multiple(
+                fanctl, ENDPOINT=Endpoint(), LOCK_DIR=Path(directory), locked=counting
+            ),
+        ):
+            controller = fanctl.FanController()
+            data = controller.status()
+            self.assertFalse(controller.acpi_locked)
+        self.assertEqual(acquired, ['thinkbook-fanctl-acpi.lock'])
+        self.assertEqual(len(ec.requests), 11)
+        self.assertEqual(data['control_mode'], 'auto')
+
+    def test_temperature_reads_k10temp_tctl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, sensor, millidegrees in (
+                ('hwmon0', 'acpitz', '99000'),
+                ('hwmon7', 'k10temp', '61250'),
+            ):
+                (root / name).mkdir()
+                (root / name / 'name').write_text(sensor + '\n')
+                (root / name / 'temp1_input').write_text(millidegrees + '\n')
+            with patch.object(fanctl, 'HWMON', root):
+                self.assertEqual(fanctl.FanController().temperature(), 61.25)
+            (root / 'hwmon7' / 'name').write_text('other\n')
+            with (
+                patch.object(fanctl, 'HWMON', root),
+                self.assertRaisesRegex(RuntimeError, 'k10temp is missing'),
+            ):
+                fanctl.FanController().temperature()
+
+    def test_deadline_uses_boottime(self):
+        with patch.object(fanctl.time, 'clock_gettime', return_value=12.5) as clock:
+            self.assertEqual(fanctl.now(), 12.5)
+        clock.assert_called_once_with(fanctl.time.CLOCK_BOOTTIME)
+
+    def test_report_file_waits_for_a_full_nonblocking_pipe(self):
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(write_fd, False)
+        data = b'x' * (1 << 20)
+        chunks = []
+
+        def drain():
+            while chunk := os.read(read_fd, 1 << 16):
+                chunks.append(chunk)
+
+        # The reader starts late, so the first writes fill the pipe.
+        reader = threading.Timer(0.1, drain)
+        reader.start()
+        try:
+            with fanctl.ReportFile(write_fd, 'w') as raw:
+                self.assertEqual(raw.write(data), len(data))
+            reader.join(5)
+        finally:
+            os.close(read_fd)
+        self.assertEqual(b''.join(chunks), data)
 
     def test_different_targets_are_encoded_and_restored_after_duration(self):
         code, ec, output, _, elapsed = self.invoke(['set', '3000', '2300', '--json'])
@@ -380,6 +488,33 @@ with TemporaryDirectory() as tmp, patch.multiple(
         )
         stages = [json.loads(line)['stage'] for line in output.splitlines()]
         self.assertEqual(stages, ['before', 'manual', 'auto_requested'])
+
+    def test_interval_sets_samples_and_tctl_is_still_checked_each_second(self):
+        code, ec, output, _, elapsed = self.invoke(
+            ['set', '3000', '3000', '--seconds', '5', '--interval', '2', '--json']
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(elapsed, 5)
+        stages = [json.loads(line)['stage'] for line in output.splitlines()]
+        self.assertEqual(stages.count('manual'), 3)
+        # One check before the setters, one per sample, one per second of sleep.
+        self.assertEqual(ec.temperature_reads, 1 + 3 + 5)
+
+    def test_hot_cpu_refuses_manual_control(self):
+        code, ec, _, error, _ = self.invoke(['set', '3000', '3000'], 'hot')
+        self.assertEqual(code, 1)
+        self.assertEqual(ec.controls, [])
+        self.assertIn('CPU Tctl reached 95.0 C (limit 90 C)', error)
+
+    def test_overheating_during_manual_control_restores_auto(self):
+        code, ec, _, error, elapsed = self.invoke(
+            ['set', '3000', '3000', '--seconds', '60'], 'overheat_in_manual'
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(ec.controls, [('fan1', 3000), ('fan2', 3000), ('fan1', 0)])
+        self.assertEqual(ec.mode()['control_mode'], 'auto')
+        self.assertIn('CPU Tctl reached 95.0 C', error)
+        self.assertEqual(elapsed, 0)
 
     def test_targets_alone_do_not_confirm_manual_mode(self):
         with (
@@ -545,6 +680,8 @@ with TemporaryDirectory() as tmp, patch.multiple(
             ['watch', '--interval', 'inf'],
             ['watch', '--interval', '1e100'],
             ['set', '3000', '3000', '--seconds', '1e100'],
+            ['set', '3000', '3000', '--seconds', '601'],
+            ['set', '3000', '3000', '--interval', '0'],
         )
         for args in cases:
             with (
