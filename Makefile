@@ -6,7 +6,7 @@ SHELL := bash
 
 PYTHON_VERSION := $(shell cat .python-version)
 PYTHON ?= python$(PYTHON_VERSION)
-RUFF_VERSION ?= 0.17.2
+RUFF_VERSION ?= 0.17.6
 RUFF_CMD ?= uvx ruff@$(RUFF_VERSION)
 PRE_COMMIT_VERSION ?= 4.7
 PRE_COMMIT_CMD ?= uvx pre-commit@$(PRE_COMMIT_VERSION)
