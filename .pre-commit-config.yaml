@@ -9,6 +9,7 @@ repos:
       - id: check-toml
       - id: check-json
       - id: check-added-large-files
+        args: [--enforce-all]
       - id: check-merge-conflict
         args: ['--assume-in-merge']
       - id: check-executables-have-shebangs
@@ -26,6 +27,9 @@ repos:
     rev: v8.30.1
     hooks:
       - id: gitleaks
+        # The default staged-only scan sees an empty index on a CI checkout.
+        pass_filenames: true
+        entry: bash -ec 'for path; do gitleaks dir --no-banner --redact --verbose -- "$path"; done' --
 
   - repo: https://github.com/rhysd/actionlint
     rev: v1.7.12
@@ -33,6 +37,7 @@ repos:
       - id: actionlint
 
   - repo: https://github.com/renovatebot/pre-commit-hooks
-    rev: 45.3.2
+    rev: 45.44.5
     hooks:
       - id: renovate-config-validator
+        args: [--no-global]

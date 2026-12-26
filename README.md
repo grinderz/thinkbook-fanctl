@@ -22,12 +22,14 @@ make install
 ```
 
 This installs the `thinkbook-fanctl` entry point, normally in `~/.local/bin`.
-The install target reads `.python-version` and selects an already installed
-system Python; on the tested machine this is `/usr/bin/python3.14`. uv's tool
-installer ignores project Python pins unless the interpreter is selected
-explicitly.
-There are no third-party Python runtime dependencies. Installing the package
-does not start monitoring or change fan speeds. Chezmoi is not involved.
+The install target reads `.python-version` and explicitly selects a matching
+system Python for `uv tool install`. Install the interpreter first. The
+`--python` and `--no-managed-python` flags select this system interpreter
+even if the shell defaults to a different Python version. On the tested
+machine the interpreter was `/usr/bin/python3.14`.
+The package has no third-party Python runtime dependencies. Installation
+does not start monitoring or change fan speeds.
+
 The default install precompiles the installed package as your user. This avoids a later
 `sudo` invocation creating root-owned `__pycache__` files that can block
 the next `uv tool install --force`. An editable install imports the files in
@@ -71,16 +73,19 @@ samples. The deadline runs on `CLOCK_BOOTTIME`, so time spent in suspend
 counts toward it. A manual session is refused, or ended with automatic
 control restored, once the CPU Tctl from `k10temp` reaches 90 °C; Tctl is
 checked at least once a second regardless of the sample interval.
-JSON monitoring output contains one object per sample; status JSON
-is general telemetry, not the Waybar custom-module `text`/`tooltip` format.
+JSON monitoring output contains one object per sample. For a Waybar custom
+module, format the telemetry into `text` and `tooltip` fields. For example,
+use `fans[].rpm` for the label and `control_mode` and `fans[].target_rpm`
+for the tooltip. Use `status --brief --json` for a single reading.
 The table prints `Control: auto` or `Control: manual`; JSON includes
 `control_mode` and `control_mode_raw`. The mode is read from the EC, so
 `stage: auto_requested` can be checked independently in the same output.
 
-RPM values must be multiples of 100. Both CLI targets are constrained to the
-limits WQA5 reports for fan 1 (2200–4500 RPM on the tested machine); these
-are not independently established limits for fan 2. Use `auto`, not a zero
-target, to return control to the firmware.
+RPM values must be multiples of 100. Both CLI targets use the limits WQA5
+reports for fan 1. On the tested 21LG with BIOS NLCN37WW, WQA5 reported
+2200–4500 RPM for fan 1. Check `status` for the range on your machine.
+Fan 2's limits have not been established independently. To return control
+to the firmware, run `auto`. A target of zero is invalid.
 
 Request/response pairs are serialized between this utility's processes.
 A second manual session is rejected. An `auto` command cancels a pending
@@ -121,8 +126,10 @@ ERCD buffer. Cleanup uses WMAE SET fan 1 = 0, which sends the global auto
 command. The EC clears a global automatic-mode flag for either manual setter.
 
 FANG indices `0x8104` / `0x8204` read current RPM divided by 100;
-`0x8125` / `0x8225` read the targets. These matched nonzero WMAE readings
-of 2200 / 1900 RPM. Drive bytes are at offset `0x02`, flags at `0x06`.
+`0x8125` / `0x8225` read the targets. In one measurement, FANG and WMAE
+both read 2200 RPM for fan 1 and 1900 RPM for fan 2. The control mode
+was not recorded. The CLI would reject 1900 RPM as a manual target on
+this machine. Drive bytes are at offset `0x02` and flags at `0x06`.
 Flags are not independent automatic-mode booleans.
 
 The fixed read-only ERCD query `B3 04 AB 00 00 00` reads EC RAM byte
@@ -130,12 +137,23 @@ The fixed read-only ERCD query `B3 04 AB 00 00 00` reads EC RAM byte
 observed as `0x08` in auto, `0x00` after setting both fans to 3000 RPM,
 and `0x08` immediately after requesting auto again.
 
-The preceding diagnostic scripts verified both fans at a target of 3000 RPM:
-2700 at 1 s, 3100 at 2 s, and 3000 at 3–5 s. After the auto request, both
-targets and measured speeds returned to zero. Different simultaneous targets,
-other speeds, longer sessions, thermal emergency overrides, and suspend/resume
-have not been tested on hardware. Package tests simulate these interfaces;
-they do not establish physical behavior for additional targets.
+In one five-second diagnostic run on model 21LG with BIOS NLCN37WW, a
+script set both targets to 3000 RPM. Both fans briefly overshot the target
+before settling.
+
+| Elapsed time | Fan 1 (RPM) | Fan 2 (RPM) |
+|---|---:|---:|
+| 1 s | 2700 | 2700 |
+| 2 s | 3100 | 3100 |
+| 3–5 s | 3000 | 3000 |
+
+After the script requested automatic control, both targets and measured
+speeds fell to zero in this run. Check `control_mode` for `auto` in
+`status --brief --json`. The fans can keep spinning under load.
+
+These observations apply to this run only. Different simultaneous targets,
+other speeds, longer sessions, thermal emergency overrides and suspend/resume
+have not been tested on hardware. Package tests simulate these interfaces.
 
 Sources: [Lenovo BIOS package](https://think.lenovo.com.cn/support/driver/driverdetail.aspx?DEditid=146557)
 and [upstream discussion of the Fan2S stub](https://lists.openwall.net/linux-kernel/2026/01/16/1362).
